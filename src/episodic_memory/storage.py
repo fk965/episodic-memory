@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from . import outcomes
 from .scoring import utility_score
 
 
@@ -20,6 +21,19 @@ def _serialize_vector(vec: np.ndarray) -> bytes:
 def _deserialize_vector(data: bytes) -> np.ndarray:
     """Unpack bytes into float32 vector."""
     return np.frombuffer(data, dtype=np.float32)
+
+
+def validate_scope(scope: dict[str, str] | None) -> dict[str, str]:
+    """Return the exact-match conditions, treating an omitted scope as global."""
+    if scope is None:
+        return {}
+    if not isinstance(scope, dict) or any(
+        not isinstance(term, str) or not term.strip()
+        for pair in scope.items()
+        for term in pair
+    ):
+        raise ValueError("scope must be a dict of non-empty string keys and values")
+    return scope.copy()
 
 
 _SCHEMA = """
@@ -48,7 +62,27 @@ CREATE TABLE IF NOT EXISTS verification_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_memory ON verification_events(memory_id);
+
+CREATE TABLE IF NOT EXISTS memory_scopes (
+    memory_id   TEXT PRIMARY KEY REFERENCES memories(id),
+    scope       TEXT NOT NULL,
+    supersedes  TEXT REFERENCES memories(id)
+);
+CREATE INDEX IF NOT EXISTS idx_scopes_parent ON memory_scopes(supersedes);
 """
+
+_RECORD_COLUMNS = """
+    m.id, m.trigger, m.judgment, m.reasoning, m.domain, m.metadata, m.created_at,
+    m.utility_score, m.adoption_count, m.correction_count, s.scope, s.supersedes
+"""
+_MEMORY_FROM = "FROM memories m LEFT JOIN memory_scopes s ON s.memory_id = m.id"
+
+
+def _decode_record(row: sqlite3.Row) -> dict[str, Any]:
+    record = dict(row)
+    record["metadata"] = json.loads(record["metadata"] or "{}")
+    record["scope"] = json.loads(record["scope"] or "{}")
+    return record
 
 
 class Storage:
@@ -56,8 +90,10 @@ class Storage:
 
     def __init__(self, db_path: str = ":memory:"):
         self._conn = sqlite3.connect(db_path)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.executescript(_SCHEMA)
+        self._conn.executescript(_SCHEMA + outcomes.SCHEMA)
 
     def close(self) -> None:
         self._conn.close()
@@ -71,23 +107,79 @@ class Storage:
         embedding: np.ndarray,
         domain: str | None = None,
         metadata: dict[str, Any] | None = None,
+        *,
+        scope: dict[str, str] | None = None,
+        supersedes: str | None = None,
     ) -> None:
-        self._conn.execute(
-            """INSERT INTO memories (id, trigger, judgment, reasoning, domain,
-               metadata, embedding, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                memory_id,
-                trigger,
-                judgment,
-                reasoning,
-                domain,
-                json.dumps(metadata or {}),
-                _serialize_vector(embedding),
-                time.time(),
-            ),
+        required = validate_scope(scope)
+        with self._conn:
+            if supersedes is not None:
+                # Serialize sibling checks with the write, including across processes.
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._check_revision(supersedes, required, domain)
+            self._conn.execute(
+                """INSERT INTO memories (id, trigger, judgment, reasoning, domain,
+                   metadata, embedding, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (memory_id, trigger, judgment, reasoning, domain, json.dumps(metadata or {}),
+                 _serialize_vector(embedding), time.time()),
+            )
+            if required or supersedes is not None:
+                self._conn.execute(
+                    "INSERT INTO memory_scopes (memory_id, scope, supersedes) VALUES (?, ?, ?)",
+                    (memory_id, json.dumps(required), supersedes),
+                )
+
+    def _check_revision(self, parent_id: str, scope: dict[str, str], domain: str | None) -> None:
+        parent = self.get(parent_id)
+        if parent is None:
+            raise KeyError(f"No memory with id {parent_id!r}")
+        if parent["domain"] != domain or not parent["scope"].items() <= scope.items():
+            raise ValueError("A revision must preserve the parent's domain and scope conditions")
+
+        siblings = self._conn.execute(
+            "SELECT memory_id, scope FROM memory_scopes WHERE supersedes = ?", (parent_id,),
         )
-        self._conn.commit()
+        for sibling_id, saved_scope in siblings:
+            sibling = json.loads(saved_scope)
+            if all(key not in scope or scope[key] == value for key, value in sibling.items()):
+                raise ValueError(
+                    f"Scope overlaps existing revision {sibling_id!r}. Siblings must be "
+                    "mutually exclusive. To refine that revision, use its ID."
+                )
+
+    def _eligible_records(
+        self,
+        scope: dict[str, str] | None,
+        *,
+        domain: str | None = None,
+        with_embedding: bool = False,
+        rank_by_outcome: bool = False,
+    ) -> list[dict[str, Any]]:
+        context = validate_scope(scope)
+        columns = _RECORD_COLUMNS
+        tables = _MEMORY_FROM
+        if with_embedding:
+            columns += ", m.embedding"
+        if rank_by_outcome:
+            columns += ", COALESCE(o.successes, 0) successes, COALESCE(o.failures, 0) failures"
+            tables += f" LEFT JOIN ({outcomes.OUTCOME_COUNTS_SQL}) o ON o.memory_id = m.id"
+        sql = f"SELECT {columns} {tables}"
+        params: tuple[str, ...] = ()
+        if domain:
+            sql += " WHERE m.domain = ?"
+            params = (domain,)
+
+        matching = []
+        replaced = set()
+        for row in self._conn.execute(sql, params):
+            record = _decode_record(row)
+            if record["scope"].items() <= context.items():
+                matching.append(record)
+                replaced.add(record["supersedes"])
+        # A matching descendant also matches every ancestor's conditions.
+        # This suppresses the entire outdated path before any similarity cutoff.
+        return [record for record in matching if record["id"] not in replaced]
 
     def knn_search(
         self,
@@ -97,50 +189,48 @@ class Storage:
         min_score: float = 0.0,
         use_utility: bool = False,
         utility_weight: float = 0.5,
+        *,
+        scope: dict[str, str] | None = None,
+        rank_by_outcome: bool = False,
     ) -> list[dict[str, Any]]:
-        """KNN search by computing cosine similarity in Python.
+        """Rank the judgments that remain applicable in this context.
 
         When ``use_utility`` is set, results are ranked by
         ``sim * (1 + utility_weight * utility_score)`` so judgments that
         proved useful surface above equally-relevant ones. The ``min_score``
         gate still applies to the raw cosine similarity, so utility can never
         pull a semantically irrelevant memory past the threshold.
+        With ``rank_by_outcome``, the adjustment uses observed successes and
+        failures, leaving judgments with no reported results at their raw score.
 
         For small to medium stores (<10K records) this is fast enough.
         At scale, swap to sqlite-vec or pgvector.
         """
-        if domain:
-            rows = self._conn.execute(
-                "SELECT id, trigger, judgment, reasoning, domain, metadata, "
-                "embedding, utility_score FROM memories WHERE domain = ?",
-                (domain,),
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                "SELECT id, trigger, judgment, reasoning, domain, metadata, "
-                "embedding, utility_score FROM memories"
-            ).fetchall()
-
-        if not rows:
-            return []
-
         scored: list[tuple[float, dict[str, Any]]] = []
-        for row in rows:
-            stored_vec = _deserialize_vector(row[6])
+        records = self._eligible_records(
+            scope, domain=domain, with_embedding=True, rank_by_outcome=rank_by_outcome,
+        )
+        for record in records:
+            stored_vec = _deserialize_vector(record["embedding"])
             sim = float(np.dot(query_vec, stored_vec))
             if sim < min_score:
                 continue
-            utility = row[7]
+            utility = record["utility_score"]
             rank_score = sim * (1.0 + utility_weight * utility) if use_utility else sim
+            if rank_by_outcome:
+                score = outcomes.outcome_score(record["successes"], record["failures"])
+                rank_score = sim + abs(sim) * utility_weight * score
             scored.append((
                 rank_score,
                 {
-                    "id": row[0],
-                    "trigger": row[1],
-                    "judgment": row[2],
-                    "reasoning": row[3],
-                    "domain": row[4],
-                    "metadata": json.loads(row[5]) if row[5] else {},
+                    "id": record["id"],
+                    "trigger": record["trigger"],
+                    "judgment": record["judgment"],
+                    "reasoning": record["reasoning"],
+                    "domain": record["domain"],
+                    "metadata": record["metadata"],
+                    "scope": record["scope"],
+                    "supersedes": record["supersedes"],
                     "distance": 1.0 - sim,
                     "utility_score": utility,
                 },
@@ -151,25 +241,18 @@ class Storage:
 
     def get(self, memory_id: str) -> dict[str, Any] | None:
         row = self._conn.execute(
-            "SELECT id, trigger, judgment, reasoning, domain, metadata, "
-            "utility_score, adoption_count, correction_count, created_at "
-            "FROM memories WHERE id = ?",
+            f"SELECT {_RECORD_COLUMNS} {_MEMORY_FROM} WHERE m.id = ?",
             (memory_id,),
         ).fetchone()
         if row is None:
             return None
-        return {
-            "id": row[0],
-            "trigger": row[1],
-            "judgment": row[2],
-            "reasoning": row[3],
-            "domain": row[4],
-            "metadata": json.loads(row[5]) if row[5] else {},
-            "utility_score": row[6],
-            "adoption_count": row[7],
-            "correction_count": row[8],
-            "created_at": row[9],
-        }
+        return _decode_record(row)
+
+    def record_outcome(self, memory_id: str, *, succeeded: bool, source: str) -> None:
+        outcomes.record_outcome(self._conn, memory_id, succeeded=succeeded, source=source)
+
+    def get_outcomes(self, memory_id: str) -> list[outcomes.OutcomeRecord]:
+        return outcomes.get_outcomes(self._conn, memory_id)
 
     def record_verification(
         self,
@@ -209,24 +292,8 @@ class Storage:
         row = self._conn.execute("SELECT COUNT(*) FROM memories").fetchone()
         return row[0] if row else 0
 
-    def get_all(self) -> list[dict[str, Any]]:
-        rows = self._conn.execute(
-            "SELECT id, trigger, judgment, reasoning, domain, "
-            "utility_score, adoption_count, correction_count FROM memories"
-        ).fetchall()
-        return [
-            {
-                "id": r[0],
-                "trigger": r[1],
-                "judgment": r[2],
-                "reasoning": r[3],
-                "domain": r[4],
-                "utility_score": r[5],
-                "adoption_count": r[6],
-                "correction_count": r[7],
-            }
-            for r in rows
-        ]
+    def get_all(self, *, scope: dict[str, str] | None = None) -> list[dict[str, Any]]:
+        return self._eligible_records(scope)
 
     def generate_id(self) -> str:
         return "mem_" + uuid.uuid4().hex[:12]
