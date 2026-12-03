@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 (unreleased)
+
+- Add exact-match scope to stored judgments and recall. Explicit revisions replace older versions only in matching contexts. Historical versions and their parent links remain readable by ID.
+- Record observed successes and failures with their sources. Outcome-weighted search can lower failed judgments below equally relevant ones with unknown results. The existing adoption-weighted mode remains available.
+- Apply the same scope and revision rules to triple export. Existing v0.2 SQLite files open directly with their data and adoption scores preserved.
+
 ## 0.2.0 (2026-07-01)
 
 Theme: make the docs and code tell the same story.

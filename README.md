@@ -6,8 +6,7 @@
 </p>
 
 <h3 align="center">
-A memory layer that remembers <em>how</em> your agent decided,<br>
-not just <em>what</em> it knows.
+Recall past judgments and apply corrections where their conditions hold.
 </h3>
 
 <p align="center">
@@ -45,8 +44,8 @@ These are **episodic memories**: decisions made, reasoning used, outcomes observ
 |---|---|---|
 | **What it stores** | Facts, preferences, conversation history | Decisions, judgments, reasoning chains |
 | **Query pattern** | "What does the user prefer?" | "How should I handle this situation?" |
-| **Feedback loop** | Optimized for storing/updating facts | Utility-weighted: was the judgment adopted or corrected? |
-| **Ranking** | Primarily semantic similarity | Similarity × (1 + α · utility), where utility is confidence-weighted |
+| **Feedback loop** | Optimized for storing/updating facts | Separate adoption feedback, explicit revisions and observed results |
+| **Ranking** | Primarily semantic similarity | Scope and revision eligibility first, then similarity with optional feedback weighting |
 | **Optimized for** | Recalling what's relevant now | Surfacing what has held up over repeated use |
 | **Training data output** | Not designed for this | Export (context, judgment, outcome) triples for fine-tuning |
 
@@ -56,7 +55,7 @@ These are **episodic memories**: decisions made, reasoning used, outcomes observ
 
 ## Does the flywheel help? (Benchmark)
 
-We built a synthetic judgment-recall task: 10 scenarios, each with two competing judgments that look alike to an embedder — one correct, one plausible-but-wrong. A held-out query restates the scenario, and we measure how often the **correct** judgment ranks first.
+The v0.2 adoption-ranking benchmark uses a synthetic judgment-recall task: 10 scenarios, each with two competing judgments that look alike to an embedder — one correct, one plausible-but-wrong. A held-out query restates the scenario, and we measure how often the **correct** judgment ranks first.
 
 The honest starting point is the **cosine baseline**: a plain embedder picks the correct judgment only a minority of the time, because it can't tell "looks relevant" from "is actually correct." That gap is the whole reason this library exists.
 
@@ -79,82 +78,43 @@ python benchmarks/judgment_recall.py
 
 ## Quickstart
 
-```bash
-pip install episodic-judgment
-```
+To use the v0.3 API from this checkout, run `python -m pip install .`. The default embedder downloads its model on first use. Pass an object with an `embed(text)` method returning a normalized NumPy vector to use your own model.
 
 ```python
 from episodic_memory import EpisodicMemory
 
-# Create an in-process memory store
-memory = EpisodicMemory()
+query = "What should I check in the order review?"
+orders = {"project": "orders", "change": "status-transition"}
 
-# Save a judgment
-memory.store(
-    trigger="User asks agent to modify config.json in production",
-    judgment="Production config changes must be confirmed with the user first",
-    reasoning="Direct config writes have caused outages before. The agent should always propose, not execute.",
-    domain="ops",
-)
-# → "mem_abc123"
+with EpisodicMemory() as memory:
+    original = memory.store(
+        trigger="Review an order requirement",
+        judgment="Check the acceptance criteria for the proposed change.",
+        reasoning="The reviewer needs to know what counts as done.",
+        domain="product",
+    )
+    corrected = memory.revise(
+        original,
+        judgment="Also check how the new statuses apply to orders already in progress.",
+        reasoning="The previous change missed existing orders and had to be reworked.",
+        scope=orders,
+    )
 
-# Later, when a similar situation arises, query past judgments
-results = memory.search(
-    query="Can I edit the production config file?",
-    top_k=3,
-)
+    assert memory.search(query, scope=orders)[0].id == corrected
+    assert memory.search(query, scope={"project": "orders", "change": "copy"})[0].id == original
+    assert memory.get(corrected).supersedes == original
 
-for r in results:
-    print(f"  [{r.distance:.2f}] {r.judgment}")
-# → [0.21] Production config changes must be confirmed with the user first
-
-# Did this judgment actually help? Let the feedback loop know.
-memory.verify("mem_abc123", adopted=True)
-
-# Next time, the utility-weighted search will rank this judgment higher.
-results = memory.search("Can I edit the production config?", use_utility=True)
+    memory.verify(corrected, adopted=True)  # The reviewer followed the advice.
+    # Later, when the result is known, attribute it to this exact version.
+    memory.record_outcome(corrected, succeeded=True, source="migration acceptance test")
+    assert memory.get_outcomes(corrected)[0].source == "migration acceptance test"
 ```
 
----
+## How recall works
 
-## The Utility Flywheel
-
-The core idea: judgments that have been repeatedly validated should rank higher than untested or disproven ones, even when the semantic similarity is the same.
-
-```
-                      ┌──────────────────┐
-                      │  store() saves   │
-                      │  a judgment      │
-                      └────────┬─────────┘
-                               │
-                               ▼
-  ┌─────────────────────────────────────────┐
-  │  search(query, use_utility=True)        │
-  │  ranks by sim × (1 + α · utility)      │
-  └─────────┬───────────────────────────────┘
-            │
-            ▼
-  ┌─────────────────────────────────────────┐
-  │  Agent follows the judgment — or not?   │
-  └─────────┬───────────────────────────────┘
-            │
-            ▼
-  ┌─────────────────────────────────────────┐
-  │  verify(id, adopted=True/False)         │
-  │  updates utility_score                  │
-  └─────────┬───────────────────────────────┘
-            │
-            ▼
-  search() with use_utility=True (loop back)
-```
-
-The ranking formula is `rank_score = cosine_similarity × (1 + α · utility_score)`. The `utility_score` is **not** a raw adoption ratio — that would score a judgment adopted once the same as one adopted a hundred times, so "repeatedly validated" would mean nothing. Instead it's the **Wilson score lower bound** on the adoption proportion, which rises with both the adoption rate *and* the amount of evidence. A judgment adopted 100× outranks one adopted 1× even though both have a 100% adoption rate.
-
-- ⍺ = 0.5 by default, adjustable via `utility_weight`
-- Raw cosine similarity is always the base — utility can't override relevance, only disambiguate it
-- `use_utility=False` (the default) preserves pure vanilla behavior
-
----
+1. Supply the conditions you know at query time, such as project and environment. A memory matches when every key/value pair in its scope is present and equal. An omitted or empty query scope matches global memories only.
+2. A matching revision replaces its parent for this query. This applies through a chain of revisions and happens before the similarity threshold or result limit. If the replacement falls below the threshold, that lineage yields no result. The original is still readable by ID.
+3. Rank the eligible judgments. The default uses cosine similarity. `use_utility=True` preserves v0.2 adoption-based ranking. `rank_by_outcome=True` instead uses observed successes and failures. At the same positive similarity, favorable evidence lifts a judgment, missing evidence leaves its rank unchanged, and unfavorable evidence lowers it. Choose one weighting mode per query.
 
 ## When to use it
 
@@ -175,41 +135,36 @@ Create a memory store. Defaults to in-memory SQLite; pass `db_path` for persiste
 
 | Parameter | Default | Description |
 |---|---|---|
-| `embedder` | `None` (auto: SentenceTransformer) | Custom embedding function: `callable(str) → list[float]` |
+| `embedder` | `None` (auto: SentenceTransformer) | Object implementing `embed(text)` with a normalized NumPy vector |
 | `db_path` | `":memory:"` | Path to SQLite database file |
 
-### `store(trigger, judgment, reasoning, domain=None, metadata=None) → str`
+### `store(trigger, judgment, reasoning, domain=None, metadata=None, *, scope=None) → str`
 
-Save a new episodic memory. Raises `ValueError` if trigger, judgment, or reasoning is empty.
+Save a judgment and return its ID. A scope is a dictionary of exact, non-blank string keys and values. Extra query keys are allowed. Metadata is descriptive and does not participate in scope matching. Memories with no scope are global.
 
-### `search(query, top_k=5, domain=None, min_score=0.0, use_utility=False, utility_weight=0.5) → list[SearchResult]`
+### `revise(memory_id, *, judgment, reasoning, scope=None) → str`
 
-Search past judgments by semantic similarity, optionally weighted by proven utility.
+Create a new version. It inherits the trigger, domain, metadata and required conditions. Supply additional conditions to narrow its applicability, or omit them to replace the parent throughout the parent's scope. Each version starts with its own feedback history. Use `get(id)` to read any version, including its `scope` and `supersedes`.
 
-| Parameter | Default | Description |
-|---|---|---|
-| `query` | required | Natural language query |
-| `top_k` | `5` | Max results |
-| `domain` | `None` | Filter by domain |
-| `min_score` | `0.0` | Minimum similarity threshold |
-| `use_utility` | `False` | Rank by relevance × utility — the flywheel |
-| `utility_weight` | `0.5` | How strongly utility boosts the ranking |
+Two direct revisions of one parent must be mutually exclusive. For example, project A and project B can have separate corrections. To refine project A for staging, revise the project A version. An inherited condition cannot be changed. Once a parent has scoped revisions, a new global replacement of that parent would overlap them and is rejected. Conflicting revisions raise `ValueError` and leave the database unchanged. An unknown parent raises `KeyError`.
 
-Returns list of `SearchResult(id, judgment, reasoning, trigger, domain, distance, metadata, utility_score)`.
+### `search(query, top_k=5, domain=None, min_score=0.0, use_utility=False, utility_weight=0.5, *, scope=None, rank_by_outcome=False) → list[SearchResult]`
 
-### `verify(memory_id, adopted, user_correction=None) → None`
+`domain` is an optional tag filter. `min_score` always applies to raw cosine similarity. Each result includes its ID, judgment, reasoning, trigger, domain, metadata, raw cosine distance, adoption-based utility score, scope and parent ID.
 
-Record whether a retrieved judgment was useful. Raises `KeyError` if the memory_id doesn't exist.
+`utility_weight` sets the strength of the selected signal. Adoption weighting uses the Wilson lower bound on the adoption proportion. Outcome weighting adjusts similarity by `abs(similarity) × utility_weight × (successes − failures) / (successes + failures + z²)`, with the same default `z = 1.44` as adoption scoring.
 
-| Parameter | Required | Description |
-|---|---|---|
-| `memory_id` | ✅ | ID returned by `store()` |
-| `adopted` | ✅ | `True` if agent followed this judgment |
-| `user_correction` | | User's correction if the judgment was wrong |
+### `verify(memory_id, adopted, user_correction=None)`
 
-### `export_triples(min_utility=0.0) → list[Triple]`
+Record whether the agent followed the judgment and optionally save the user's feedback text. Call `revise` when you have an explicit replacement and know where it applies.
 
-Export (context, judgment, outcome) triples for fine-tuning. Only exports memories with `utility_score > min_utility` (strictly greater, so unverified memories are excluded by default).
+### `record_outcome(memory_id, *, succeeded, source)` and `get_outcomes(memory_id)`
+
+Append an observed success or failure with a non-blank source, such as a test run or follow-up review. Each call records one observation. Leave unknown results unrecorded. Reading the history returns observations in insertion order, each with its result, source and timestamp. Adoption feedback, including data from v0.2, does not create outcome observations.
+
+### `export_triples(min_utility=0.0, *, scope=None) → list[Triple]`
+
+Export eligible judgments in the supplied context whose adoption-based utility exceeds the threshold. Each triple carries the record's required scope and the v0.2 adoption/correction counters in its `outcome` field. The export is a snapshot for that context. Keep the SQLite database to preserve revision links, exceptions in other contexts and individual outcome observations.
 
 ### `close()`
 
@@ -219,9 +174,7 @@ Close the underlying storage connection. Also works as a context manager: `with 
 
 ## The hard part is the verification signal
 
-Be clear-eyed about where the difficulty lives. This library packages the *easy* 20%: storing judgments and ranking them by a confidence-weighted score. The *hard* 80% — deciding, reliably, whether a past judgment was actually adopted or should have been corrected — is left to you, via `verify()`.
-
-The flywheel is only as good as that signal. If your `adopted=True/False` calls are guesses, the utility scores are noise and you have a plain vector store with extra steps. Before adopting this library, make sure you have a trustworthy source of that signal: an explicit human thumbs-up/down, a downstream success metric, a test that passes or fails, a user who edits the agent's action. That source — not this code — is what determines whether episodic memory works for you.
+The caller supplies the scope, the corrected judgment and the evidence source. A reviewer's decision to follow advice is observable immediately. Whether that advice helped may only become clear after an acceptance test, an incident review or a later correction. Log each signal when it becomes available. The library does not infer scope from the query or verify the source on your behalf.
 
 ---
 
@@ -236,13 +189,9 @@ The flywheel is only as good as that signal. If your `adopted=True/False` calls 
 
 ## Project Status
 
-Early release (v0.2.0). The core loop (store → search → verify → weighted recall) is stable and tested, but expect additions before 1.0:
+v0.3 adds scoped revisions and outcome-aware recall. Opening a v0.2 SQLite file adds tables for the new features. Existing judgments are global and retain their IDs, embeddings and adoption feedback. Upgrade all readers of a shared database before writing scoped records; v0.2 readers cannot enforce scope.
 
-- Pluggable ANN backends (sqlite-vec, pgvector) for >10K records
-- Concurrent / multi-process access
-- Time-decayed utility weighting
-- Memory consolidation (merge duplicate judgments)
-- Streaming export for online fine-tuning
+The tests exercise paired in-scope and out-of-scope examples. Measuring repeated corrections and misapplication on held-out, real project reviews remains open.
 
 ---
 

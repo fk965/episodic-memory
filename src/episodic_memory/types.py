@@ -18,6 +18,8 @@ class MemoryRecord:
     utility_score: float = 0.0
     adoption_count: int = 0
     correction_count: int = 0
+    scope: dict[str, str] = field(default_factory=dict)
+    supersedes: str | None = None
 
 
 @dataclass
@@ -32,6 +34,8 @@ class SearchResult:
     distance: float
     metadata: dict[str, Any]
     utility_score: float
+    scope: dict[str, str] = field(default_factory=dict)
+    supersedes: str | None = None
 
 
 @dataclass
@@ -41,3 +45,4 @@ class Triple:
     context: str
     judgment: str
     outcome: dict[str, Any]
+    scope: dict[str, str] = field(default_factory=dict)

@@ -7,9 +7,11 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
+SentenceTransformer: type[Any] | None
 try:
-    from sentence_transformers import SentenceTransformer
+    from sentence_transformers import SentenceTransformer as _SentenceTransformer
 
+    SentenceTransformer = _SentenceTransformer
     _HAS_SENTENCE_TRANSFORMERS = True
 except ImportError:
     SentenceTransformer = None
@@ -45,7 +47,7 @@ class Embedder:
     def _ensure_model(self) -> Any:
         if self._model is not None:
             return self._model
-        if not _HAS_SENTENCE_TRANSFORMERS:
+        if not _HAS_SENTENCE_TRANSFORMERS or SentenceTransformer is None:
             raise RuntimeError(
                 "sentence-transformers is not installed. "
                 "Install it with: pip install sentence-transformers"
